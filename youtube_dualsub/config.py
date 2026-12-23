@@ -41,7 +41,8 @@ LOCAL_CONFIG = ROOT / "config.local.json"
 #: v9: gap-fill ignores English ">>" speaker marks and letter case; an
 #:     English sentence's first word stranded in other speech (at a
 #:     fragment's start or the previous one's end) rejoins its sentence.
-INGEST_VERSION = 9
+#: v10: human captions lose their invisible padding (zero-width spaces).
+INGEST_VERSION = 10
 
 #: Bump when the rules that accept or reject a wiki answer for a term change
 #: (``terms.py``). It keys the lookup cache, the cached per-video context and

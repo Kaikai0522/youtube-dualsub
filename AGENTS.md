@@ -206,6 +206,15 @@ were exact repeats and the median cue lasted 0.18 s — 262 real lines arriving 
 1729 cues. Without the collapse the subtitles strobe and the translator is billed
 for every duplicate.
 
+**Manual captions lose their zero-width spaces, but keep zero-width joiners**
+(`ytdlp_source._clean`, 2026-12-24). An uploader padded every line of
+`Caxv8tLATnc` with U+200B, 14,072 in all. `\s` does not match them, so they
+counted towards the row length and cut "You guys find / him?" in two. Same 692
+lines, times and translation, cut both ways: 684 → 625 cues, under 0.8 s 22 → 10,
+two-row cues 88 → 29. U+200C and U+200D stay: they hold emoji together and are
+spelling in Persian and Hindi. The `Caxv8tLATnc` figures under "A source row is
+at most 50 characters" were taken with the padding still in.
+
 **A cue never outlives the next cue's start** (`pipeline/shape.py`). The
 readability floor `min_duration_s` is a soft bound that only fills genuine gaps.
 Holding a line longer covers the next speaker, which makes the subtitle lie about

@@ -352,12 +352,12 @@ def _parse_json3(payload: str) -> list[tuple[float, float, str]]:
         segs = event.get("segs")
         if not segs:
             continue
-        text = "".join(s.get("utf8", "") for s in segs).strip()
+        text = _clean("".join(s.get("utf8", "") for s in segs))
         if not text:
             continue
         start = float(event.get("tStartMs", 0)) / 1000.0
         dur = float(event.get("dDurationMs", 0)) / 1000.0
-        cues.append((start, start + dur, _clean(text)))
+        cues.append((start, start + dur, text))
     return cues
 
 
@@ -404,7 +404,11 @@ def _vtt_seconds(m: re.Match[str], offset: int) -> float:
 
 
 _TAG = re.compile(r"</?[^>]+>")
+#: Zero-width space, word joiner and BOM: some uploaders pad every line with
+#: them, and ``\s`` matches none. The zero-width *joiners* (U+200C, U+200D) stay:
+#: they hold emoji together and are spelling in Persian and Hindi.
+_INVISIBLE = re.compile("[\u200b\u2060\ufeff]")
 
 
 def _clean(text: str) -> str:
-    return re.sub(r"\s+", " ", _TAG.sub("", text)).strip()
+    return re.sub(r"\s+", " ", _INVISIBLE.sub("", _TAG.sub("", text))).strip()

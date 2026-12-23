@@ -8,6 +8,8 @@ of their predecessor and the median cue lasted 0.18s.
 
 from __future__ import annotations
 
+import json
+
 from youtube_dualsub.sources.ytdlp_source import _collapse_rolling, _parse_json3, _parse_vtt
 
 
@@ -69,3 +71,39 @@ class TestParsers:
     def test_vtt_with_hours(self):
         payload = "WEBVTT\n\n01:02:03.500 --> 01:02:04.000\nLate.\n"
         assert _parse_vtt(payload)[0][0] == 3723.5
+
+
+class TestInvisiblePadding:
+    """Some uploaders pad every line with zero-width spaces (U+200B): 14,072 of
+    them in the English track of Caxv8tLATnc. ``\\s`` does not match them, so they
+    counted towards a row's length and cut short sentences in two."""
+
+    PADDED = (
+        "\u200b\u200b\u200b \u200bAnd if one of them manages \u200b \u200b\u200b\n"
+        "\u200b\u200b \u200bto kill one of us,\u200b \u200b\u200b"
+    )
+
+    @staticmethod
+    def _json3(*texts: str) -> str:
+        return json.dumps({"events": [
+            {"tStartMs": 1000 * i, "dDurationMs": 1000, "segs": [{"utf8": t}]}
+            for i, t in enumerate(texts)
+        ]})
+
+    def test_json3(self):
+        assert _parse_json3(self._json3(self.PADDED)) == [
+            (0.0, 1.0, "And if one of them manages to kill one of us,")
+        ]
+
+    def test_vtt(self):
+        payload = f"WEBVTT\n\n00:00:01.000 --> 00:00:02.000\n{self.PADDED}\n"
+        assert _parse_vtt(payload) == [
+            (1.0, 2.0, "And if one of them manages to kill one of us,")
+        ]
+
+    def test_a_line_of_padding_alone_is_no_line(self):
+        assert _parse_json3(self._json3("\u200b \u200b", "Next.")) == [(1.0, 2.0, "Next.")]
+
+    def test_an_emoji_held_together_by_a_joiner_survives(self):
+        family = "\U0001f468\u200d\U0001f469\u200d\U0001f467"
+        assert _parse_json3(self._json3(family)) == [(0.0, 1.0, family)]
