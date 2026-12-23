@@ -270,7 +270,10 @@ def _split_long(
         groups = max(1, min(n, int(cue.duration / min_piece_s))) if min_piece_s > 0 else n
         bounds = [round(k * n / groups) for k in range(groups + 1)]
         parts_en = ["\n".join(p.strip() for p in parts_en[a:b]) for a, b in zip(bounds, bounds[1:])]
-        parts_zh = ["\n".join(p.strip() for p in parts_zh[a:b]) for a, b in zip(bounds, bounds[1:])]
+        # Stripped, or two empty rows become a newline that passes for a translation.
+        parts_zh = [
+            "\n".join(p.strip() for p in parts_zh[a:b]).strip() for a, b in zip(bounds, bounds[1:])
+        ]
         n = groups
         if n == 1:
             out.append(_replace_text(cue, parts_en[0], parts_zh[0]))

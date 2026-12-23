@@ -87,3 +87,14 @@ def test_overrides_from_the_command_line():
     assert parse_set(["asr.beam_size=1", "asr.language=ja", "asr.batched=false"]) == {
         "asr": {"beam_size": 1, "language": "ja", "batched": False}
     }
+
+
+def test_the_harness_scores_whisper_unless_told_otherwise():
+    """English auto-captions are the transcript in the app; here they would hide Whisper."""
+    from youtube_dualsub.asr_eval import eval_settings
+
+    plain = eval_settings({}).audio
+    assert (tuple(plain.auto_caption_languages), plain.prefer_manual_captions) == ((), False)
+
+    asked = eval_settings(parse_set(['audio.auto_caption_languages=["en"]'])).audio
+    assert tuple(asked.auto_caption_languages) == ("en",)

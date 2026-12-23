@@ -43,10 +43,14 @@
   const HOLD_GAP_S = 0.6;
   const HOLD_MAX_S = 1.5;
   const PREV_SCALE = 0.8;
+  // A replacement line that outlasts the one on screen by less than this has
+  // been read already.
+  const REMAINDER_MIN_S = 0.3;
 
   const STAGE_LABELS = {
     queued: "排隊中",
     audio: "取得音訊",
+    draft: "翻譯草稿",
     vocals: "分離人聲",
     asr: "語音辨識",
     diarize: "分析對話輪替",
@@ -69,6 +73,7 @@
     [/^Filling gaps from YouTube captions.*/, "用 YouTube 自動字幕補上漏掉的句子"],
     [/^Retiming YouTube lines.*/, "校正補上句子的時間"],
     [/^Using (\d+) human-uploaded captions.*/, "使用官方字幕（$1 行）"],
+    [/^Using (\d+) YouTube auto-caption lines.*/, "使用 YouTube 自動字幕（$1 行）"],
     [/^Reusing (\d+) cached transcript lines.*/, "使用已存的逐字稿（$1 句）"],
     [/^Reusing cached context.*/, "使用已存的全片摘要"],
     [/^All (\d+) lines already translated.*/, "已翻譯完成（$1 句）"],
@@ -98,6 +103,21 @@
 
   const player = () => document.getElementById("movie_player");
   const video = () => document.querySelector("#movie_player video");
+
+  // During an ad the <video> is playing the ad, so its clock says nothing about
+  // where the viewer is in the video.
+  const adShowing = () => {
+    const host = player();
+    return Boolean(
+      host && (host.classList.contains("ad-showing") || host.classList.contains("ad-interrupting")),
+    );
+  };
+
+  /** Where the viewer is, in seconds, or null while that is unknown. */
+  function viewerPosition() {
+    const v = video();
+    return v && !adShowing() ? v.currentTime : null;
+  }
 
   /**
    * The overlay, attached to the current player. Called every frame, so the
@@ -252,21 +272,32 @@
     }
     const fraction = event.fraction;
     if (fraction != null && fraction > 0 && fraction < 1) {
-      return `${label} ${Math.round(fraction * 100)}%`;
+      label = `${label} ${Math.round(fraction * 100)}%`;
     }
-    return label;
+    // The label goes inside parentheses, so it loses its own.
+    return event.draft ? `字幕：草稿（${label.replace(/（[^）]*）/g, "")}）` : label;
   }
 
   // -------------------------------------------------------------- cues ----
 
   /** Replace every cue inside [lo, hi] with `incoming`, keeping the list sorted. */
   function spliceCues(incoming, lo, hi, replaceAll) {
-    if (replaceAll) {
-      state.cues = incoming.slice();
-    } else {
-      const kept = state.cues.filter((c) => c.s < lo || c.s > hi);
-      state.cues = kept.concat(incoming);
+    const at = viewerPosition();
+    const showing = at == null ? null : state.cues[findCue(at)];
+    let kept = replaceAll ? [] : state.cues.filter((c) => c.s < lo || c.s > hi);
+    // A translated line on screen is being read: it stays until its end, and
+    // what replaces it takes over from there. A draft and the final lines cut
+    // the speech in different places, so swapping at once would jump mid-read.
+    if (showing && showing.zh) {
+      const until = showing.e;
+      const after = (cues) =>
+        cues
+          .filter((c) => c.e <= showing.s || c.e > until + REMAINDER_MIN_S)
+          .map((c) => (c.e > until && c.s < until ? { ...c, s: until } : c));
+      kept = after(kept.filter((c) => c !== showing)).concat(showing);
+      incoming = after(incoming);
     }
+    state.cues = kept.concat(incoming);
     state.cues.sort((a, b) => a.s - b.s);
     state.index = -1;
     state.lastKey = "";
@@ -316,13 +347,9 @@
     const v = video();
     if (!overlay || !v) return;
 
-    const host = player();
-    // During an ad the <video> is playing the ad, so its clock means nothing
-    // for our cues. Hide rather than guess.
-    const adShowing =
-      host && (host.classList.contains("ad-showing") || host.classList.contains("ad-interrupting"));
-    overlay.classList.toggle("dualsub-ad", Boolean(adShowing));
-    if (adShowing) return;
+    const ad = adShowing();
+    overlay.classList.toggle("dualsub-ad", ad);
+    if (ad) return;
 
     const t = v.currentTime;
     const idx = findCue(t);
@@ -382,7 +409,7 @@
       const response = await fetch(`${API}/api/jobs`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ video_id: id }),
+        body: JSON.stringify({ video_id: id, position: viewerPosition() || 0 }),
       });
       if (!response.ok) throw new Error(`backend returned ${response.status}`);
     } catch (error) {
@@ -404,6 +431,7 @@
 
     socket.addEventListener("open", () => {
       state.reconnects = 0;
+      sendPosition();
     });
     socket.addEventListener("message", (event) => {
       let payload;
@@ -428,6 +456,15 @@
     });
   }
 
+  /** Tell the backend where the viewer is: what plays next is translated first. */
+  function sendPosition() {
+    const position = viewerPosition();
+    if (position == null) return;
+    if (state.socket && state.socket.readyState === WebSocket.OPEN) {
+      state.socket.send(JSON.stringify({ position }));
+    }
+  }
+
   function handleEvent(event) {
     switch (event.type) {
       case "progress": {
@@ -441,7 +478,11 @@
         break;
       }
       case "done": {
-        const captions = event.used_manual_captions ? "，使用官方字幕" : "";
+        const captions = event.used_manual_captions
+          ? "，使用官方字幕"
+          : event.used_auto_captions
+            ? "，使用 YouTube 自動字幕"
+            : "";
         setStatus(
           `字幕完成：${event.cue_count} 句（${formatElapsed(event.elapsed_s)}${captions}）`,
           1,
@@ -457,7 +498,9 @@
         break;
       }
       case "error": {
-        stop();
+        // A translated draft is still worth reading when the rest failed.
+        if (state.cues.some((c) => c.zh)) setButton(true, false);
+        else stop();
         setStatus(`字幕產生失敗：${event.message}`, null, true);
         break;
       }
@@ -512,12 +555,16 @@
   }
 
   document.addEventListener("yt-navigate-finish", onNavigate);
+  // Media events do not bubble, but they can be captured on the way down.
+  document.addEventListener("seeked", sendPosition, true);
 
   // The control bar is rebuilt on layout changes (theater, fullscreen), which
   // silently drops our button; re-adding it is cheap enough to just poll.
   const keepAlive = setInterval(() => {
     ensureButton();
-    if (state.active) ensureOverlay();
+    if (!state.active) return;
+    ensureOverlay();
+    sendPosition();
   }, 1500);
 
   // `unload` and `beforeunload` are blocked by YouTube's permissions policy —

@@ -40,7 +40,7 @@ from difflib import SequenceMatcher
 from pathlib import Path
 from typing import Iterable, Sequence
 
-from .config import DATA_DIR, ROOT, ensure_dirs, load_settings
+from .config import DATA_DIR, ROOT, Settings, ensure_dirs, load_settings
 
 log = logging.getLogger(__name__)
 
@@ -222,13 +222,20 @@ def reference(video_id: str, language: str) -> dict:
     return data
 
 
+def eval_settings(overrides: dict) -> Settings:
+    """Whisper's own transcript: human captions are the reference, and YouTube's
+    auto-captions stand in for it only when ``overrides`` ask to score them
+    (``--set audio.auto_caption_languages=["en"]``)."""
+    whisper_only = {"audio": {"auto_caption_languages": []}}
+    no_reference = {"audio": {"prefer_manual_captions": False}}
+    return load_settings(_deep_merge(_deep_merge(whisper_only, overrides), no_reference))
+
+
 def transcribe(video_id: str, overrides: dict) -> list[Line]:
     from .pipeline.orchestrator import Orchestrator
     from .store import Store
 
-    settings = load_settings(
-        _deep_merge(overrides, {"audio": {"prefer_manual_captions": False}})
-    )
+    settings = eval_settings(overrides)
     started = time.time()
     result = Orchestrator(settings, Store()).transcript(video_id)
     log.info("%s: %d lines in %.0f s", video_id, len(result.sentences), time.time() - started)
@@ -354,7 +361,7 @@ def main(argv: list[str] | None = None) -> int:
     print()
     print_table(rows, baseline)
 
-    settings = load_settings(_deep_merge(overrides, {"audio": {"prefer_manual_captions": False}}))
+    settings = eval_settings(overrides)
     stamp = time.strftime("%Y%m%d-%H%M%S")
     path = EVAL_DIR / "results" / f"{stamp}{'-' + args.label if args.label else ''}.json"
     path.parent.mkdir(parents=True, exist_ok=True)

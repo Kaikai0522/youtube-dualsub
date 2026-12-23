@@ -98,11 +98,13 @@ def translate_sentences(
     client: OllamaClient | None = None,
     on_batch: BatchCb | None = None,
     progress: ProgressCb | None = None,
+    position: Callable[[], float] = lambda: 0.0,
 ) -> list[Translation]:
     """Translate ``sentences``, emitting each finished batch through ``on_batch``.
 
     Batches are emitted as they complete so the viewer can start watching after
     the first one instead of waiting for the whole video (decision Q16).
+    ``position`` is where the viewer is now, in seconds; those lines come first.
     """
     if not sentences:
         return []
@@ -121,66 +123,65 @@ def translate_sentences(
     system = _system_prompt(settings, language)
     terms = {**context.terms, **(glossary or {})}
 
-    # (position of the batch's first line in `sentences`, the batch)
-    batches = [
-        (i, sentences[i : i + cfg.batch_size]) for i in range(0, len(sentences), cfg.batch_size)
-    ]
-    lanes = _lanes(batches, cfg.parallel)
-
+    schedule = _Schedule(
+        [s.end for s in sentences], cfg.batch_size, cfg.opening_batch_size, position
+    )
     results: list[Translation] = []
+    #: (source, target) per finished line, None where translation failed. What
+    #: the next batch reads as its history, so pronouns and running jokes stay
+    #: coherent.
+    pairs: dict[int, tuple[str, str] | None] = {}
     lock = threading.Lock()
     stop = threading.Event()
-    finished = [0]
 
-    def run_lane(lane: list[tuple[int, Sequence[Sentence]]]) -> None:
-        #: Sliding window of (source, target) pairs, so pronouns and running
-        #: jokes stay coherent across batch boundaries within the lane.
-        history: list[tuple[str, str]] = []
-        for start, batch in lane:
-            if stop.is_set():
+    def translate_run(run: range) -> None:
+        batch = sentences[run.start : run.stop]
+        upcoming = [s.text for s in sentences[run.stop : run.stop + cfg.lookahead_lines]]
+        with lock:
+            history = _history(pairs, run.start, cfg.context_pairs)
+        translated = _translate_batch(
+            client, batch, system, _context_block(context.summary, _relevant(terms, batch)),
+            history, settings, upcoming=upcoming,
+        )
+
+        # Callbacks write to SQLite and rebuild cues from shared state, so
+        # workers take turns delivering; only the model calls overlap.
+        with lock:
+            for i, s, t in zip(run, batch, translated, strict=True):
+                pairs[i] = (s.text, t.text) if t.status is TranslationStatus.OK else None
+            results.extend(translated)
+            if progress:
+                progress(
+                    len(pairs) / len(sentences), f"Translated {len(pairs)}/{len(sentences)} lines"
+                )
+            if on_batch:
+                on_batch(translated)
+
+    def work(last: range | None) -> None:
+        while not stop.is_set():
+            run = schedule.next(last)
+            if run is None:
                 return
-            end = start + len(batch)
-            upcoming = [s.text for s in sentences[end : end + cfg.lookahead_lines]]
-            context_block = _context_block(context.summary, _relevant(terms, batch))
-            translated = _translate_batch(
-                client, batch, system, context_block, history, settings,
-                upcoming=upcoming,
-            )
-
-            by_index = {t.index: t for t in translated}
-            for sentence in batch:
-                target = by_index.get(sentence.index)
-                if target and target.status is TranslationStatus.OK:
-                    history.append((sentence.text, target.text))
-            del history[: max(0, len(history) - cfg.context_pairs)]
-
-            # Callbacks write to SQLite and rebuild cues from shared state, so
-            # lanes take turns delivering; only the model calls overlap.
-            with lock:
-                results.extend(translated)
-                finished[0] += 1
-                if progress:
-                    progress(
-                        finished[0] / len(batches),
-                        f"Translated batch {finished[0]}/{len(batches)}",
-                    )
-                if on_batch:
-                    on_batch(translated)
+            translate_run(run)
+            last = run
 
     try:
-        if len(lanes) == 1:
-            run_lane(lanes[0])
-        else:
-            with ThreadPoolExecutor(len(lanes), thread_name_prefix="translate") as pool:
-                futures = [pool.submit(run_lane, lane) for lane in lanes]
-                try:
-                    for future in futures:
-                        future.result()
-                except BaseException:
-                    # A cancelled job (raised from on_batch) stops every lane
-                    # at its next batch; finished batches are already saved.
-                    stop.set()
-                    raise
+        # Alone first: the viewer is waiting for exactly these lines.
+        opening = schedule.next(None)
+        translate_run(opening)
+        with ThreadPoolExecutor(cfg.parallel, thread_name_prefix="translate") as pool:
+            # One worker reads on from the opening lines; the others spread out.
+            futures = [
+                pool.submit(work, opening if i == 0 else None) for i in range(cfg.parallel)
+            ]
+            try:
+                for future in futures:
+                    future.result()
+            except BaseException:
+                # A cancelled job (raised from on_batch) stops every worker at
+                # its next batch; finished batches are already saved.
+                stop.set()
+                raise
     finally:
         if owns_client:
             client.unload()
@@ -193,17 +194,101 @@ def translate_sentences(
     return results
 
 
-def _lanes(batches: list, parallel: int) -> list[list]:
-    """Split the batches into contiguous runs, one per concurrent request.
+def _history(
+    pairs: dict[int, tuple[str, str] | None], start: int, count: int
+) -> list[tuple[str, str]]:
+    """The last ``count`` finished pairs that lead straight up to line ``start``."""
+    out: list[tuple[str, str]] = []
+    i = start - 1
+    while len(out) < count and i in pairs:
+        if pairs[i]:
+            out.append(pairs[i])
+        i -= 1
+    return out[::-1]
 
-    Contiguous rather than interleaved, so each lane still carries its own
-    running history; only the lane boundaries start cold. The first lane covers
-    the start of the video, and even at a quarter of the throughput it stays
-    far ahead of playback.
+
+class _Schedule:
+    """Which lines a free worker translates next, as a range.
+
+    1. The first untranslated line from the playhead on, unless a worker is
+       about to reach it: at the start, and again after the viewer seeks. A few
+       lines at first, because the viewer is waiting for them.
+    2. Else the lines after the worker's last, so that it carries its own
+       history; only the start of a run is translated cold.
+    3. Else the middle of the longest untouched run, looking ahead of the
+       playhead before looking behind it. With eight workers on a fresh video
+       that is eight evenly spaced runs.
+
+    One worker reading on from the playhead stays ahead of it: at an eighth of
+    the throughput it does about 1.1 lines a second, and people speak 0.5.
     """
-    count = max(1, min(parallel, len(batches)))
-    size = -(-len(batches) // count)
-    return [batches[i : i + size] for i in range(0, len(batches), size)]
+
+    def __init__(
+        self, ends: Sequence[float], size: int, opening: int, position: Callable[[], float]
+    ) -> None:
+        self._ends = ends
+        self._size = size
+        self._opening = min(opening, size)
+        self._position = position
+        self._free = [True] * len(ends)
+        #: Where each busy worker will read on from.
+        self._heading: set[int] = set()
+        self._lock = threading.Lock()
+
+    def next(self, last: range | None) -> range | None:
+        """Lines for the worker that just finished ``last``; None when there are none."""
+        with self._lock:
+            if last:
+                self._heading.discard(last.stop)
+            start, size = self._pick(last)
+            if start is None:
+                return None
+            stop = start
+            while stop < min(start + size, len(self._free)) and self._free[stop]:
+                self._free[stop] = False
+                stop += 1
+            self._heading.add(stop)
+            return range(start, stop)
+
+    def _pick(self, last: range | None) -> tuple[int | None, int]:
+        at = self._position()
+        count = len(self._free)
+        current = next((i for i, end in enumerate(self._ends) if end > at), 0)
+        wanted = next((i for i in range(current, count) if self._free[i]), None)
+        reading_on = last is not None and last.stop < count and self._free[last.stop]
+        if (
+            wanted is not None
+            and wanted not in self._heading
+            and not (reading_on and wanted == last.stop)
+        ):
+            return wanted, self._opening
+        if reading_on:
+            # 4, 8, 16: up to full batches once the viewer has something to read.
+            return last.stop, min(self._size, 2 * len(last))
+        for lo, hi in ((current, count), (0, current)):
+            runs = self._runs(lo, hi)
+            if runs:
+                a, b = max(runs, key=lambda run: run[1] - run[0])
+                batches = -(-(b - a) // self._size)
+                return a + batches // 2 * self._size, self._size
+        return None, 0
+
+    def _runs(self, lo: int, hi: int) -> list[tuple[int, int]]:
+        """Untouched ``[a, b)`` runs, less the lines a busy worker goes to next."""
+        runs = []
+        i = lo
+        while i < hi:
+            if not self._free[i]:
+                i += 1
+                continue
+            a = i
+            while i < hi and self._free[i]:
+                i += 1
+            if a in self._heading:
+                a += self._size
+            if a < i:
+                runs.append((a, i))
+        return runs
 
 
 # --------------------------------------------------------------------------

@@ -9,14 +9,12 @@ Two things live here:
     migration that is killing the DASH audio-only URLs.
 
 ``fetch_manual_subtitles``
-    Only ever returns *human-uploaded* captions. YouTube's auto-captions never
-    replace Whisper as the transcript (decision Q2).
+    Only ever returns *human-uploaded* captions.
 
 ``fetch_auto_captions``
-    YouTube's auto-captions, used only to fill lines Whisper missed
-    (``pipeline/gapfill.py``). Q2 assumed they carry no punctuation; the
-    Japanese track now does, and against human captions it matched Whisper's
-    accuracy while missing fewer lines.
+    YouTube's auto-captions: the transcript itself or a draft of it
+    (``pipeline/autocaptions.py``), and the lines Whisper missed
+    (``pipeline/gapfill.py``).
 """
 
 from __future__ import annotations

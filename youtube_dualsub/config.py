@@ -73,9 +73,21 @@ class AudioConfig:
     sample_rate: int = 16000  # what Whisper wants; resampled by ffmpeg
     cookies_from_browser: str | None = None  # e.g. "chrome" for age-gated videos
     # Human-uploaded captions beat anything we can transcribe locally and cost
-    # zero GPU seconds. Auto-generated tracks never replace Whisper (decision
-    # Q2); they only fill its gaps (asr.youtube_gap_fill).
+    # zero GPU seconds.
     prefer_manual_captions: bool = True
+    # Languages whose YouTube auto-captions *are* the transcript when they are
+    # punctuated: no audio, no Whisper. Measured, not assumed: English beat
+    # Whisper on every pooled metric; Japanese made worse translations and
+    # stays out (pipeline/autocaptions.py has the numbers).
+    auto_caption_languages: tuple[str, ...] = ("en",)
+    # Everywhere else, show subtitles made from the auto-captions while Whisper
+    # works, and replace them with its result. Never stored, so not in the
+    # fingerprint.
+    draft: bool = True
+    # How far ahead of the viewer the draft reaches: until Whisper's lines take
+    # over. Measured, those came 0.18-0.25 x the video's length after the start.
+    draft_base_s: float = 60.0
+    draft_share: float = 0.25
     max_duration_s: int = 3 * 60 * 60  # hard ceiling: 3 hours (decision Q15)
 
 
@@ -253,6 +265,9 @@ class TranslateConfig:
     # also set by start.ps1). The GPU is close to saturated, so more will not help.
     batch_size: int = 16
     parallel: int = 8
+    # The first lines under the playhead, at the start and after a seek: few,
+    # because the viewer is waiting. The batches after them double in size.
+    opening_batch_size: int = 4
 
     # The ladder must be able to reach one line: measured on this video, every
     # sentence translates correctly on its own, including the ones that make a
@@ -363,6 +378,11 @@ class Settings:
                 f"vocals{int(self.vocals.enabled)}",
                 self._diarization_key(),
                 f"manual{int(self.audio.prefer_manual_captions)}",
+                *(
+                    [f"auto{','.join(self.audio.auto_caption_languages)}"]
+                    if self.audio.auto_caption_languages
+                    else []
+                ),
                 f"sent{s.target_chars},{s.target_s},{s.max_chars},"
                 f"{s.max_sentence_s},{s.hard_pause_s},{s.caption_max_s}",
             ]

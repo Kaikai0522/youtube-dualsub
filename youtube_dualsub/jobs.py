@@ -49,6 +49,8 @@ class JobHandle:
     cues: list[Cue] = field(default_factory=list)
     state: dict[str, Any] = field(default_factory=lambda: {"type": "progress", "stage": "queued"})
     meta: dict[str, Any] = field(default_factory=dict)
+    #: Where the viewer is, in seconds, as the extension last reported it.
+    position: float = 0.0
     result: JobResult | None = None
     _reaper: asyncio.Task | None = None
 
@@ -69,13 +71,13 @@ class JobManager:
         return self._handles.get(video_id)
 
     def start(
-        self, video_id: str, *, force_retranslate: bool = False
+        self, video_id: str, *, force_retranslate: bool = False, position: float = 0.0
     ) -> JobHandle:
         with self._lock:
             handle = self._handles.get(video_id)
             if handle and handle.running:
                 return handle
-            handle = JobHandle(video_id=video_id)
+            handle = JobHandle(video_id=video_id, position=position)
             self._handles[video_id] = handle
 
         loop = asyncio.get_running_loop()
@@ -106,6 +108,7 @@ class JobManager:
                     "stage": progress.stage.value,
                     "fraction": progress.fraction,
                     "message": progress.message,
+                    "draft": progress.draft,
                 }
             )
 
@@ -126,6 +129,7 @@ class JobManager:
                 on_cues=on_cues,
                 should_cancel=handle.cancel.is_set,
                 force_retranslate=retranslate,
+                position=lambda: handle.position,
             )
             handle.result = result
             publish(
@@ -136,6 +140,7 @@ class JobManager:
                     "cue_count": len(result.cues),
                     "elapsed_s": round(result.elapsed_s, 1),
                     "used_manual_captions": result.used_manual_captions,
+                    "used_auto_captions": result.used_auto_captions,
                 }
             )
         except Cancelled:
@@ -208,6 +213,7 @@ def stage_label(stage: str) -> str:
     return {
         Stage.QUEUED.value: "Queued",
         Stage.AUDIO.value: "Fetching audio",
+        Stage.DRAFT.value: "Translating a draft",
         Stage.VOCALS.value: "Isolating vocals",
         Stage.ASR.value: "Transcribing",
         Stage.DIARIZE.value: "Telling speakers apart",

@@ -237,15 +237,103 @@ def test_the_hard_constraints_are_always_in_the_system_prompt():
     assert "Simplified" in system
 
 
-class TestParallelLanes:
-    def test_lanes_are_contiguous_runs_of_batches(self):
-        from youtube_dualsub.pipeline.translate import _lanes
+class TestSchedule:
+    """Which lines the next free worker takes. Line k is spoken at k to k + 0.9 s."""
 
-        assert _lanes(list(range(10)), 4) == [[0, 1, 2], [3, 4, 5], [6, 7, 8], [9]]
-        assert _lanes(list(range(2)), 4) == [[0], [1]]
-        assert _lanes([0], 4) == [[0]]
+    def schedule(self, n, at=0.0):
+        from youtube_dualsub.pipeline.translate import _Schedule
 
-    def test_concurrent_lanes_still_translate_every_line_in_order(self):
+        self.at = at
+        return _Schedule([k + 0.9 for k in range(n)], 16, 4, lambda: self.at)
+
+    def test_eight_workers_spread_over_a_fresh_video(self):
+        s = self.schedule(1000)
+        opening = s.next(None)
+        taken = [s.next(opening)] + [s.next(None) for _ in range(7)]
+
+        assert (opening, taken[0]) == (range(0, 4), range(4, 12))
+        starts = sorted(run.start for run in taken)
+        assert min(b - a for a, b in zip(starts, starts[1:])) >= 100, "each a run of its own"
+        assert all(len(run) == 16 for run in taken[1:])
+
+    def test_a_worker_reads_on_so_it_keeps_its_history(self):
+        s = self.schedule(1000)
+        run = s.next(None)
+        other = s.next(None)
+
+        assert s.next(run).start == run.stop
+        assert s.next(other).start == other.stop
+
+    def test_the_lines_after_a_busy_worker_are_left_to_it(self):
+        s = self.schedule(20)
+        first = s.next(None)
+
+        assert first == range(0, 4)
+        assert s.next(None) is None, "the other 16 are the first worker's next batch, or two"
+        assert s.next(first) == range(4, 12)
+
+    def test_seeking_gets_a_short_batch_there_at_once(self):
+        s = self.schedule(1000)
+        run = s.next(None)
+        self.at = 605.5
+
+        there = s.next(run)
+        assert there == range(605, 609)
+        assert s.next(None).start != 609, "that one is being read on"
+        assert s.next(there) == range(609, 617)
+
+    def test_seeking_just_before_a_hole_fills_the_hole(self):
+        """The line under the playhead is done; the one after it is nobody's."""
+        s = self.schedule(1000)
+        run = s.next(None)
+        self.at = 500.0
+        away = s.next(run)
+        self.at = 2.0
+
+        assert s.next(away) == range(4, 8)
+
+    def test_what_is_ahead_comes_before_what_is_behind(self):
+        s = self.schedule(100, at=62.0)
+        order, last = [], None
+        while (last := s.next(last)) is not None:
+            order.extend(last)
+
+        assert order[:38] == list(range(62, 100))
+        assert sorted(order) == list(range(100))
+
+    @pytest.mark.parametrize("at", [0.0, 3.2, 49.5, 500.0])
+    @pytest.mark.parametrize("workers", [1, 3, 8])
+    def test_every_line_is_taken_exactly_once(self, at, workers):
+        s = self.schedule(170, at=at)
+        last = [None] * workers
+        taken, idle = [], 0
+        while idle < workers:
+            idle = 0
+            for w in range(workers):
+                last[w] = s.next(last[w])
+                taken.extend(last[w] or [])
+                idle += last[w] is None
+            self.at = (self.at * 7 + 31) % 200  # a restless viewer
+
+        assert sorted(taken) == list(range(170))
+
+
+class TestParallelWorkers:
+    def test_the_viewer_s_lines_come_first_and_the_rest_still_comes(self):
+        client = FakeClient([{str(k): "甲" for k in range(1, 5)}] * 20)
+        emitted: list[list[int]] = []
+
+        result = translate_sentences(
+            sentences(40), VideoContext(),
+            small_batches(batch_size=4, opening_batch_size=2, parallel=4),
+            client=client, on_batch=lambda b: emitted.append([t.index for t in b]),
+            position=lambda: 21.5,
+        )
+
+        assert emitted[0] == [21, 22]
+        assert [t.index for t in result] == list(range(40))
+
+    def test_concurrent_workers_still_translate_every_line_in_order(self):
         client = FakeClient([{"1": "甲", "2": "乙"}] * 4)
         emitted: list[int] = []
 
@@ -258,7 +346,7 @@ class TestParallelLanes:
         assert sorted(emitted) == list(range(8))
         assert all(t.status is TranslationStatus.OK for t in result)
 
-    def test_a_cancellation_in_one_lane_stops_the_others(self):
+    def test_a_cancellation_in_one_worker_stops_the_others(self):
         class Stop(Exception):
             pass
 
@@ -274,4 +362,4 @@ class TestParallelLanes:
                 sentences(32), VideoContext(), small_batches(parallel=2),
                 client=client, on_batch=on_batch,
             )
-        assert len(client.prompts) < 16, "lanes stopped instead of finishing the video"
+        assert len(client.prompts) < 16, "workers stopped instead of finishing the video"

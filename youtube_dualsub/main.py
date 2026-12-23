@@ -8,6 +8,7 @@ viewer starts watching after the first batch rather than after the last
 
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 from contextlib import asynccontextmanager
@@ -20,7 +21,7 @@ from pydantic import BaseModel, Field
 
 from .config import LOCAL_CONFIG, Settings, ensure_dirs, load_settings
 from .export import write_ass, write_srt
-from .jobs import JobManager, initial_events, stage_label
+from .jobs import JobHandle, JobManager, initial_events, stage_label
 from .models import VideoContext
 from .pipeline import shape
 from .pipeline.orchestrator import context_key, protected_terms
@@ -90,6 +91,9 @@ def manager() -> JobManager:
 class StartRequest(BaseModel):
     video_id: str = Field(min_length=11, max_length=11, pattern=r"^[A-Za-z0-9_-]{11}$")
     retranslate: bool = False
+    #: Where the viewer is, in seconds. A stored transcript starts translating
+    #: before the WebSocket is up, so the first position comes with the request.
+    position: float = Field(default=0.0, ge=0)
 
 
 class SettingsPatch(BaseModel):
@@ -155,7 +159,9 @@ def patch_settings(patch: SettingsPatch) -> dict[str, Any]:
 
 @app.post("/api/jobs")
 async def start_job(request: StartRequest) -> dict[str, Any]:
-    handle = manager().start(request.video_id, force_retranslate=request.retranslate)
+    handle = manager().start(
+        request.video_id, force_retranslate=request.retranslate, position=request.position
+    )
     return {"video_id": handle.video_id, "running": handle.running}
 
 
@@ -225,22 +231,41 @@ async def job_socket(websocket: WebSocket, video_id: str) -> None:
         }
 
     queue = await mgr.subscribe(handle)
+    # Either one ending means the client left. It decides when to leave, and
+    # leaving is what pauses any follow-up work, so "done" ends neither.
+    tasks = {
+        asyncio.create_task(_send_events(websocket, handle, queue)),
+        asyncio.create_task(_receive_position(websocket, handle)),
+    }
     try:
-        for event in initial_events(handle):
-            await websocket.send_json(event)
-        while True:
-            event = await queue.get()
-            await websocket.send_json(event)
-            if event["type"] in ("done", "error"):
-                # Keep the socket open: the client decides when to leave, and
-                # leaving is what pauses any follow-up work.
-                continue
+        finished, _ = await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
+        for task in finished:
+            task.result()
     except WebSocketDisconnect:
         pass
     except Exception:  # noqa: BLE001
         log.exception("websocket for %s failed", video_id)
     finally:
+        for task in tasks:
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
         await mgr.unsubscribe(handle, queue)
+
+
+async def _send_events(websocket: WebSocket, handle: JobHandle, queue: asyncio.Queue) -> None:
+    for event in initial_events(handle):
+        await websocket.send_json(event)
+    while True:
+        await websocket.send_json(await queue.get())
+
+
+async def _receive_position(websocket: WebSocket, handle: JobHandle) -> None:
+    """The extension reports where the viewer is; translation starts there."""
+    while True:
+        message = await websocket.receive_json()
+        at = message.get("position") if isinstance(message, dict) else None
+        if isinstance(at, (int, float)) and at >= 0:
+            handle.position = float(at)
 
 
 # ---------------------------------------------------------------- helpers --

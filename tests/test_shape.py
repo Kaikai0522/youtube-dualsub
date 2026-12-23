@@ -307,3 +307,13 @@ class TestLineWidth:
         assert len(cues) == 1
         assert cues[0].source.count("\n") == 1 and cues[0].target.count("\n") == 1
         assert all(len(row) <= Settings().shape.max_chars_en for row in cues[0].source.split("\n"))
+
+
+def test_two_rows_of_an_untranslated_line_carry_no_translation():
+    """A bare newline as the target passed for a translation in the overlay
+    (fhpAolluo9g: 10 of 457 cues, before the first line was translated)."""
+    text = "I snuck an Olympian into a high school track meet and nobody noticed"
+    cues = shape.build_cues([Sentence(index=0, start=0.0, end=1.2, text=text)], [], Settings())
+
+    assert len(cues) == 1 and "\n" in cues[0].source
+    assert cues[0].target == ""

@@ -37,6 +37,19 @@ class TestAsrFingerprint:
             != Settings().asr_fingerprint
         )
 
+    def test_the_languages_taken_from_auto_captions_matter(self):
+        """Whisper's transcript and YouTube's are different transcripts."""
+        off = with_(audio={"auto_caption_languages": []})
+        assert off.asr_fingerprint != Settings().asr_fingerprint
+        assert "|autoen|" in Settings().asr_fingerprint
+        assert off.asr_fingerprint == Settings().asr_fingerprint.replace("|autoen", ""), (
+            "dualsub-eval's stored transcripts stay valid"
+        )
+
+    def test_the_draft_does_not_matter(self):
+        """It is shown and thrown away, never stored."""
+        assert with_(audio={"draft": False}).asr_fingerprint == Settings().asr_fingerprint
+
     def test_sentence_building_thresholds_matter(self):
         """These decide what a stored 'sentence' is, so they belong in the key."""
         for override in (

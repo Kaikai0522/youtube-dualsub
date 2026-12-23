@@ -61,7 +61,9 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--no-wiki", action="store_true",
                    help="do not look terminology up online; trust the model's renderings")
     p.add_argument("--no-manual-captions", action="store_true",
-                   help="always transcribe, even when human captions exist")
+                   help="ignore human captions")
+    p.add_argument("--no-auto-captions", action="store_true",
+                   help="transcribe with Whisper even where YouTube's auto-captions would do")
     p.add_argument("--retranslate", action="store_true",
                    help="discard cached translations but keep the transcript")
     p.add_argument("--reset", action="store_true", help="discard everything for this video")
@@ -89,6 +91,8 @@ def _overrides(args: argparse.Namespace) -> dict:
         out.setdefault("context", {})["wiki_lookup"] = False
     if args.no_manual_captions:
         out.setdefault("audio", {})["prefer_manual_captions"] = False
+    if args.no_auto_captions:
+        out.setdefault("audio", {})["auto_caption_languages"] = []
     return out
 
 
@@ -162,6 +166,14 @@ class _ProgressPrinter:
             print(file=sys.stderr)
 
 
+def _transcript_source(result: JobResult, settings: Settings) -> str:
+    if result.used_manual_captions:
+        return "human-uploaded captions"
+    if result.used_auto_captions:
+        return "YouTube auto-captions"
+    return f"Whisper {settings.asr.model}"
+
+
 def _report(result: JobResult, settings: Settings, written: list[str]) -> None:
     zh = [c.target for c in result.cues if c.target]
     fallbacks = sum(
@@ -176,7 +188,7 @@ def _report(result: JobResult, settings: Settings, written: list[str]) -> None:
     print(f"  {speed:.1f}x faster than watching it")
     print()
     print(f"  spoken language     {language_name(result.language)}")
-    print(f"  transcript source   {'human-uploaded captions' if result.used_manual_captions else 'Whisper ' + settings.asr.model}")
+    print(f"  transcript source   {_transcript_source(result, settings)}")
     print(f"  vocal isolation     {'on' if settings.vocals.enabled else 'off'}")
     print(f"  translation model   {settings.translate.model}")
     print(f"  OpenCC {settings.postprocess.opencc_config:<12} {'on' if settings.postprocess.opencc_enabled else 'off'}")

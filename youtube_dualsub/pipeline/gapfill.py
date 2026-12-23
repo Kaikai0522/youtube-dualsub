@@ -43,17 +43,13 @@ from difflib import SequenceMatcher
 
 from ..models import Fragment, Word
 from ..sources.ytdlp_source import AutoLine
+from .autocaptions import fragment, spoken_lines
 
 _SLACK_S = 1.0
 _MAX_TEXT_FOUND = 0.34
 _MAX_TIME_COVERED = 0.5
 _MIN_CHARS = 2
 
-#: Sound tags YouTube writes for non-speech: [笑い], [叫び声], [音楽], [Music].
-_SOUND_TAG = re.compile(r"\[[^\]]*\]")
-#: English auto-captions mark a change of speaker with ">>". It is not speech:
-#: on PvTyTUkuem8 it passed as a two-letter line Whisper "missed", 28 times.
-_SPEAKER_MARK = re.compile(r">>\s*")
 _NOT_TEXT = re.compile(r"[\s、。，,.!?！？…ー〜~「」『』()（）・♪\-]")
 
 
@@ -64,20 +60,10 @@ def fill_gaps(fragments: list[Fragment], lines: list[AutoLine]) -> list[Fragment
         for f in fragments
         for w in (f.words or [Word(start=f.start, end=f.end, text=f.text)])
     ]
-    spoken = []
-    for start, end, pieces in lines:
-        pieces = [(t, _SPEAKER_MARK.sub("", _SOUND_TAG.sub("", text))) for t, text in pieces]
-        pieces = [(t, text) for t, text in pieces if text.strip()]
-        if pieces:
-            spoken.append((start, end, pieces))
+    spoken = spoken_lines(lines)
 
     added: list[Fragment] = []
     for i, (start, end, pieces) in enumerate(spoken):
-        # A line's json3 window stays up while the next one rolls in; the next
-        # *spoken* line's start is where this one's speech ends. A [笑い] tag
-        # rolling in 0.43 s later does not end a 31-character sentence.
-        if i + 1 < len(spoken) and start < spoken[i + 1][0] < end:
-            end = spoken[i + 1][0]
         wanted = _letters("".join(text for _, text in pieces))
         if len(wanted) < _MIN_CHARS or end <= start:
             continue
@@ -93,7 +79,7 @@ def fill_gaps(fragments: list[Fragment], lines: list[AutoLine]) -> list[Fragment
         pieces, end = _drop_heard_edges(pieces, end, heard, earliest)
         if len(_letters("".join(text for _, text in pieces))) < _MIN_CHARS:
             continue
-        added.append(_fragment(pieces, end))
+        added.append(fragment(pieces, end))
     return added
 
 
@@ -134,19 +120,6 @@ def _drop_heard_edges(
         pieces.pop()
         end = t
     return pieces, end
-
-
-def _fragment(pieces: list[tuple[float, str]], end: float) -> Fragment:
-    words = []
-    for k, (t, text) in enumerate(pieces):
-        stop = pieces[k + 1][0] if k + 1 < len(pieces) else end
-        words.append(Word(start=t, end=max(stop, t + 0.05), text=text))
-    return Fragment(
-        start=words[0].start,
-        end=words[-1].end,
-        text="".join(w.text for w in words).strip(),
-        words=words,
-    )
 
 
 #: How far around YouTube's window Whisper listens for the line. The measured

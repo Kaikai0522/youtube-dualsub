@@ -88,3 +88,38 @@ def test_export_before_anything_is_transcribed_is_404(client):
 
 def test_export_rejects_unknown_formats(client):
     assert client.get("/api/export/IqcS1d3eXYc.vtt").status_code == 400
+
+
+def test_the_viewer_s_position_reaches_the_job(client, monkeypatch):
+    """With the request, for the first lines; then over the WebSocket, for seeking."""
+    import threading
+
+    from youtube_dualsub import jobs
+    from youtube_dualsub.pipeline.orchestrator import JobResult
+
+    seen: list[float] = []
+    moved = threading.Event()
+
+    class Watching:
+        def __init__(self, settings, store):
+            pass
+
+        def run(self, video_id, *, position, on_progress, **kwargs):
+            seen.append(position())
+            for _ in range(200):
+                if position() != seen[0]:
+                    break
+                moved.wait(0.02)
+            seen.append(position())
+            return JobResult(video_id=video_id, title="t", duration_s=1.0, used_auto_captions=True)
+
+    monkeypatch.setattr(jobs, "Orchestrator", Watching)
+    client.post("/api/jobs", json={"video_id": "IqcS1d3eXYc", "position": 12.5})
+    with client.websocket_connect("/ws/jobs/IqcS1d3eXYc") as ws:
+        ws.send_json({"position": -1})
+        ws.send_json({"position": 300.25})
+        while (event := ws.receive_json())["type"] != "done":
+            pass
+
+    assert seen == [12.5, 300.25]
+    assert event["used_auto_captions"] is True

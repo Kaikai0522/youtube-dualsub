@@ -20,6 +20,8 @@ from enum import Enum
 class Stage(str, Enum):
     QUEUED = "queued"
     AUDIO = "audio"
+    #: Translating YouTube's auto-captions to show while Whisper works.
+    DRAFT = "draft"
     VOCALS = "vocals"
     ASR = "asr"
     DIARIZE = "diarize"
@@ -35,6 +37,7 @@ class Stage(str, Enum):
 #: Human-readable ordering used for progress reporting.
 STAGE_ORDER: tuple[Stage, ...] = (
     Stage.AUDIO,
+    Stage.DRAFT,
     Stage.VOCALS,
     Stage.ASR,
     Stage.DIARIZE,
@@ -131,4 +134,6 @@ class Progress:
     #: 0.0-1.0 within the current stage, or None when indeterminate.
     fraction: float | None = None
     message: str = ""
+    #: Draft subtitles are on screen and better ones are being made.
+    draft: bool = False
     detail: dict[str, object] = field(default_factory=dict)

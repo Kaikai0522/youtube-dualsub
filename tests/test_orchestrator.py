@@ -55,8 +55,19 @@ class FakeClient:
         count = sum(1 for line in prompt.split("Lines:")[-1].splitlines() if line.strip())
         return {str(i + 1): f"譯文{i + 1}" for i in range(count)}
 
+    def preload(self):
+        log_event("preload")
+
     def unload(self):
         self.unloaded = True
+
+    def unload_and_wait(self):
+        log_event("release")
+
+
+#: What touched the GPU, in order.
+EVENTS: list[str] = []
+log_event = EVENTS.append
 
 
 @pytest.fixture
@@ -89,6 +100,7 @@ def fakes(monkeypatch, tmp_path):
 
     def transcribe(path, settings, language=None, prompt=None, duration_s=None, progress=None):
         calls["asr"] += 1
+        log_event("whisper")
         calls["asr_language"] = language
         return orch.asr_stage.Transcription(fragments=fragments(), language=language or "en")
 
@@ -102,6 +114,7 @@ def fakes(monkeypatch, tmp_path):
     monkeypatch.setattr(orch.asr_stage, "transcribe", transcribe)
     monkeypatch.setattr(orch, "OllamaClient", FakeClient)
     FakeClient.instances = []
+    EVENTS.clear()
     return calls
 
 
@@ -205,7 +218,7 @@ def test_cancelling_pauses_and_keeps_what_was_finished(settings, store, fakes):
         return seen["batches"] >= 1
 
     def count(cues, lo, hi):
-        seen["batches"] += 1
+        seen["batches"] += any(c.target for c in cues)  # the original alone comes first
 
     with pytest.raises(orch.Cancelled):
         orch.Orchestrator(settings, store).run(
@@ -223,7 +236,7 @@ def test_resuming_only_translates_what_is_missing(settings, store, fakes):
     seen = {"batches": 0}
 
     def count(cues, lo, hi):
-        seen["batches"] += 1
+        seen["batches"] += any(c.target for c in cues)  # the original alone comes first
 
     with pytest.raises(orch.Cancelled):
         orch.Orchestrator(settings, store).run(
@@ -254,6 +267,228 @@ def test_an_unreachable_llm_degrades_to_english_only(settings, store, fakes, mon
     assert result.cues
     assert all(c.source for c in result.cues)
     assert all(c.target == "" for c in result.cues)
+
+
+def test_the_original_is_on_screen_before_the_first_translation(settings, store, fakes):
+    seen: list[list[Cue]] = []
+    orch.Orchestrator(settings, store).run(VIDEO, on_cues=lambda cues, lo, hi: seen.append(cues))
+
+    assert {c.target for c in seen[0]} == {""}
+    assert seen[0][0].source.startswith("Wait") and seen[0][-1].source == "Go for the portal!"
+
+
+def test_the_original_does_not_wait_for_the_summary(settings, store, fakes, monkeypatch):
+    order: list[str] = []
+    monkeypatch.setattr(
+        orch.context_stage, "build_context", lambda *a, **k: order.append("summary") or orch.VideoContext()
+    )
+    settings = _merge(settings, {"context": {"enabled": True}})
+    orch.Orchestrator(settings, store).run(VIDEO, on_cues=lambda *a: order.append("cues"))
+
+    assert order[:2] == ["cues", "summary"]
+
+
+def test_translation_starts_at_the_viewer(settings, store, fakes):
+    """Three lines, the viewer at the last one."""
+    seen: list[list[Cue]] = []
+    orch.Orchestrator(settings, store).run(
+        VIDEO, on_cues=lambda cues, lo, hi: seen.append(cues), position=lambda: 3.5
+    )
+
+    assert [c.source for c in seen[1]] == ["Go for the portal!"]
+    assert seen[1][0].target
+
+
+def test_a_short_line_merged_across_two_batches_is_shown_at_once(settings, store, fakes):
+    """The first two lines share a cue; the viewer is at the second, so its batch
+    comes first. Its translation must not wait for the last pass."""
+    seen: list[tuple[list[Cue], float]] = []
+    orch.Orchestrator(settings, store).run(
+        VIDEO, on_cues=lambda cues, lo, hi: seen.append((cues, lo)), position=lambda: 1.5
+    )
+
+    cues, lo = seen[1]
+    assert cues[0].source.endswith("We're cooked.") and cues[0].target
+    assert lo == cues[0].start, "the window covers the cue, or the client keeps the old one too"
+
+
+class TestAutoCaptions:
+    ENGLISH = [
+        (0.0, 2.0, [(0.0, ">> Wait, he's got gapples.")]),
+        (2.0, 4.0, [(2.0, "We're cooked.")]),
+        (4.0, 6.0, [(4.0, "Go for the portal!")]),
+    ]
+    JAPANESE = [
+        (0.0, 2.0, [(0.0, "待って、やばい。")]),
+        (2.0, 4.0, [(2.0, "もうだめだ。")]),
+        (50.0, 52.0, [(50.0, "ポータルに行け!")]),
+    ]
+
+    @pytest.fixture
+    def settings(self, settings) -> Settings:
+        # Gap filling decodes the audio again, and the audio here is fake.
+        return _merge(settings, {"asr": {"youtube_gap_fill": False}})
+
+    @pytest.fixture
+    def captions(self, monkeypatch, fakes):
+        def use(language, lines):
+            from dataclasses import replace
+
+            monkeypatch.setattr(
+                orch.audio_stage, "probe", lambda v, s: replace(info(), language=language)
+            )
+            monkeypatch.setattr(orch.audio_stage, "get_auto_captions", lambda i, s: lines)
+
+        return use
+
+    def test_without_ollama_the_draft_shows_the_original(
+        self, settings, store, fakes, captions, monkeypatch
+    ):
+        from youtube_dualsub.llm import LlmError
+
+        def unreachable(self):
+            raise LlmError("Ollama is not running")
+
+        monkeypatch.setattr(FakeClient, "ensure_available", unreachable)
+        captions("ja", self.JAPANESE)
+        _, frames = self.screen(settings, store)
+
+        assert [c.source for c in frames[0]] == ["待って、やばい。", "もうだめだ。", "ポータルに行け!"]
+        assert "gapples" in frames[-1][0].source and fakes["asr"] == 1
+
+    @staticmethod
+    def screen(settings, store, **kwargs):
+        """What the viewer has after each event, spliced as the server does."""
+        from youtube_dualsub.jobs import _splice
+
+        frames: list[list[Cue]] = [[]]
+        result = orch.Orchestrator(settings, store).run(
+            VIDEO,
+            on_cues=lambda cues, lo, hi: frames.append(_splice(frames[-1], cues, lo, hi)),
+            **kwargs,
+        )
+        return result, frames[1:]
+
+    def test_punctuated_english_is_the_transcript(self, settings, store, fakes, captions):
+        captions("en-US", self.ENGLISH)
+        result = orch.Orchestrator(settings, store).run(VIDEO)
+
+        assert result.used_auto_captions is True
+        assert (fakes["audio"], fakes["asr"]) == (0, 0)
+        assert [s.text for s in result.sentences] == [
+            "Wait, he's got gapples.", "We're cooked.", "Go for the portal!",
+        ]
+        assert store.load_sentences(VIDEO, settings.asr_fingerprint)
+
+    def test_english_without_punctuation_goes_to_whisper(self, settings, store, fakes, captions):
+        captions("en", [(i, i + 1, [(i, "so we are going to go now i think")]) for i in range(9)])
+        result = orch.Orchestrator(settings, store).run(VIDEO)
+
+        assert result.used_auto_captions is False
+        assert fakes["asr"] == 1
+
+    def test_the_languages_can_be_switched_off(self, settings, store, fakes, captions):
+        captions("en", self.ENGLISH)
+        settings = _merge(settings, {"audio": {"auto_caption_languages": []}})
+        orch.Orchestrator(settings, store).run(VIDEO)
+
+        assert fakes["asr"] == 1
+
+    def test_human_captions_still_come_first(self, settings, store, fakes, captions, monkeypatch):
+        captions("en", self.ENGLISH)
+        monkeypatch.setattr(
+            orch.audio_stage, "get_manual_captions", lambda i, s: ("en", [(0.0, 1.5, "Hi.")])
+        )
+        result = orch.Orchestrator(settings, store).run(VIDEO)
+
+        assert result.used_manual_captions and not result.used_auto_captions
+
+    def test_japanese_shows_a_draft_and_ends_with_whispers_lines(
+        self, settings, store, fakes, captions
+    ):
+        captions("ja", self.JAPANESE)
+        result, frames = self.screen(settings, store)
+
+        drafted = next(f for f in frames if all(c.target for c in f))
+        assert [c.source for c in drafted] == ["待って、やばい。", "もうだめだ。", "ポータルに行け!"]
+        assert frames[-1] == result.cues, "no draft line may survive, even past the last cue"
+        assert [s.text for s in result.sentences] == [f.text.strip() for f in fragments()]
+
+    def test_a_translated_draft_never_turns_back_into_bare_original(
+        self, settings, store, fakes, captions
+    ):
+        captions("ja", self.JAPANESE)
+        _, frames = self.screen(settings, store)
+
+        first = next(i for i, f in enumerate(frames) if all(c.target for c in f))
+        assert all(c.target for f in frames[first:] for c in f)
+
+    def test_the_model_leaves_the_gpu_before_whisper_loads(self, settings, store, fakes, captions):
+        """They do not fit together: 11.4 GB, and 1.4 GB left."""
+        captions("ja", self.JAPANESE)
+        self.screen(settings, store)
+
+        assert EVENTS == ["preload", "release", "whisper"]
+
+    def test_the_draft_reaches_only_as_far_as_whisper_needs(
+        self, settings, store, fakes, captions
+    ):
+        captions("ja", self.JAPANESE)
+        settings = _merge(settings, {"audio": {"draft_base_s": 10.0, "draft_share": 0.0}})
+        _, frames = self.screen(settings, store, should_cancel=lambda: False)
+
+        whisper_at = next(i for i, f in enumerate(frames) if any("gapples" in c.source for c in f))
+        assert [bool(c.target) for c in frames[whisper_at - 1]] == [True, True, False]
+
+    def test_progress_says_that_a_draft_is_showing(self, settings, store, fakes, captions):
+        captions("ja", self.JAPANESE)
+        seen: list[tuple[Stage, bool]] = []
+        self.screen(settings, store, on_progress=lambda p: seen.append((p.stage, p.draft)))
+
+        assert (Stage.DRAFT, False) in seen and (Stage.TRANSLATE, True) in seen
+        assert seen[0] == (Stage.AUDIO, False) and seen[-1] == (Stage.DONE, False)
+
+    def test_a_failed_draft_does_not_fail_the_job(
+        self, settings, store, fakes, captions, monkeypatch
+    ):
+        captions("ja", self.JAPANESE)
+        real = orch.translate_stage.translate_sentences
+
+        def broken_once(*args, **kwargs):
+            monkeypatch.setattr(orch.translate_stage, "translate_sentences", real)
+            raise RuntimeError("Ollama went away")
+
+        monkeypatch.setattr(orch.translate_stage, "translate_sentences", broken_once)
+        result, frames = self.screen(settings, store)
+
+        assert fakes["asr"] == 1
+        assert frames[-1] == result.cues and all(c.target for c in result.cues)
+
+    def test_leaving_during_the_draft_pauses_before_whisper(
+        self, settings, store, fakes, captions
+    ):
+        captions("ja", self.JAPANESE)
+        seen = {"n": 0}
+
+        def count(cues, lo, hi):
+            seen["n"] += 1
+
+        with pytest.raises(orch.Cancelled):
+            orch.Orchestrator(settings, store).run(
+                VIDEO, on_cues=count, should_cancel=lambda: seen["n"] >= 2
+            )
+
+        assert fakes["asr"] == 0
+        assert store.get_job(VIDEO)["stage"] == Stage.PAUSED.value
+        assert not store.load_sentences(VIDEO, settings.asr_fingerprint), "a draft is not kept"
+
+    def test_nobody_watching_means_no_draft(self, settings, store, fakes, captions):
+        """The CLI wants the file, not something to look at meanwhile."""
+        captions("ja", self.JAPANESE)
+        orch.Orchestrator(settings, store).run(VIDEO)
+
+        assert "preload" not in EVENTS
+        assert store.get_job(VIDEO)["stage"] == Stage.DONE.value
 
 
 class TestSpeakers:

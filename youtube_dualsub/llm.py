@@ -16,6 +16,7 @@ from __future__ import annotations
 import json
 import logging
 import re
+import time
 from typing import Any
 
 import ollama
@@ -161,12 +162,43 @@ class OllamaClient:
         raw = self.complete(prompt, system=system, json_mode=True, max_tokens=max_tokens)
         return parse_json(raw)
 
+    def preload(self) -> None:
+        """Load the model now, with the context size translation will ask for.
+
+        A different ``num_ctx`` later would make Ollama load it a second time.
+        """
+        try:
+            self._client.generate(model=self.model, prompt="", options={"num_ctx": self.num_ctx})
+        except Exception as exc:  # noqa: BLE001 - translation reports it properly
+            log.debug("could not preload %s: %s", self.model, exc)
+
     def unload(self) -> None:
         """Ask Ollama to evict the model so the VRAM comes back."""
         try:
             self._client.generate(model=self.model, prompt="", keep_alive=0)
         except Exception as exc:  # noqa: BLE001
             log.debug("could not unload %s: %s", self.model, exc)
+
+    def unload_and_wait(self, timeout_s: float = 15.0) -> None:
+        """Evict the model and return once its VRAM is free for Whisper.
+
+        Never call this while the model is still loading: Ollama then ignores
+        the eviction *and* lists no model, with 10 GB already taken (measured
+        2026-12-24). Once loaded, it is gone from the list and from VRAM within
+        0.25 s of the call.
+        """
+        self.unload()
+        deadline = time.monotonic() + timeout_s
+        while time.monotonic() < deadline:
+            try:
+                loaded = {m.get("model") or m.get("name") for m in self._client.ps()["models"]}
+            except Exception as exc:  # noqa: BLE001 - no Ollama, nothing loaded
+                log.debug("could not list loaded models: %s", exc)
+                return
+            if self.model not in loaded:
+                return
+            time.sleep(0.1)
+        log.warning("%s is still loaded after %.0f s; Whisper may run out of VRAM", self.model, timeout_s)
 
     def ensure_available(self) -> None:
         try:

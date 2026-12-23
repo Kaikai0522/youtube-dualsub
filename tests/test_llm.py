@@ -146,6 +146,56 @@ def test_transport_failures_become_llm_errors():
         client.complete("prompt")
 
 
+class TestVram:
+    """Whisper loads right after; the model has to be gone, not just told to go."""
+
+    class Ollama:
+        def __init__(self, listed):
+            self.listed = list(listed)
+            self.generated: list[dict] = []
+
+        def generate(self, **kwargs):
+            self.generated.append(kwargs)
+
+        def ps(self):
+            here = self.listed.pop(0) if self.listed else False
+            return {"models": [{"model": "test-model"}] if here else [{"model": "another"}]}
+
+    def client(self, *listed):
+        client = OllamaClient("test-model", num_ctx=4096)
+        client._client = self.Ollama(listed)
+        return client
+
+    def test_unloading_waits_until_the_model_is_gone(self):
+        client = self.client(True, True, False)
+        client.unload_and_wait()
+
+        assert client._client.generated[0]["keep_alive"] == 0
+        assert client._client.listed == [], "asked until it was no longer listed"
+
+    def test_a_model_that_will_not_leave_does_not_hang_the_job(self):
+        self.client(*[True] * 50).unload_and_wait(timeout_s=0.2)
+
+    def test_no_ollama_means_nothing_to_wait_for(self):
+        client = OllamaClient("test-model")
+
+        class Refused:
+            def generate(self, **kwargs):
+                raise ConnectionError("refused")
+
+            ps = generate
+
+        client._client = Refused()
+        client.preload()
+        client.unload_and_wait()
+
+    def test_preloading_asks_for_the_context_translation_uses(self):
+        """Another num_ctx would make Ollama load the model a second time."""
+        client = self.client()
+        client.preload()
+        assert client._client.generated[0]["options"] == {"num_ctx": 4096}
+
+
 class TestParseJson:
     def test_fenced_output_is_accepted(self):
         """Dropping format=json must stay survivable, so fences must parse."""

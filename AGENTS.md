@@ -76,6 +76,43 @@ segmentation (already run for diarization) covered 63 % of it. Unmeasured idea:
 Silero ∪ pyannote as Whisper's speech regions — check recall on `0RcKbPmnvRU`
 first, since longer chunks already hurt once (vad_threshold 0.2).
 
+**English auto-captions are the transcript; Japanese ones are only a draft**
+(`audio.auto_caption_languages`, `pipeline/autocaptions.py`, 2026-12-24). They
+arrive 2–4 s after the click, Whisper's lines after 0.18–0.25 × the video's
+length. Against human captions (`dualsub-eval` set) YouTube's track beat this
+pipeline on every pooled metric in English (WER 24.9 vs 27.2 %, recall 97.4 vs
+95.5 %, precision 97.0 vs 93.2 %). Japanese looks just as good on CER (23.6 vs
+27.2 %) **and is not**: translated and scored against human Chinese captions
+(33 min, character-bigram F, paired bootstrap) it came out 0.024 worse, 95 %
+−0.042 to −0.004. Do not add `ja` on the strength of the CER. English had only 8
+minutes with human Chinese (+0.016, −0.028 to +0.055): not shown to be worse,
+which is weaker than shown to be equal.
+A blind side-by-side viewing (2026-12-24, 12 clips) did not settle it either: only
+the 6 clips of `fhpAolluo9g` compared the two recognisers, 4 preferred YouTube's
+and 2 Whisper's, and all 6 picks were the right-hand version, so side alone
+explains them. The other 6 (`Caxv8tLATnc`) were human captions mistaken for
+Whisper. **A cached transcript is not necessarily Whisper's**: human captions are
+stored under the same fingerprint, so check the video's `subtitles` first.
+
+**An unpunctuated track is never the transcript** (`autocaptions.punctuated`).
+4 of 15 English videos (`-C_hRVM0_po`, `92ziHtxeKDk`, `w_SWVBwcpdE`,
+`mltj5p6l1-8`) had not one end mark in 2100–3500 words; the other 11 had one
+every 3–17 words. Nothing lies in between, so the threshold is not delicate.
+Those four go draft → Whisper like Japanese.
+
+**The draft's model must have left the GPU before Whisper loads**
+(`_Live.release_gpu`). gemma4:12b takes 11.4 GB and leaves 1.4 GB. An eviction
+sent *while the model is loading* is ignored, and `ollama ps` lists nothing at
+that moment, so "unload, then poll until the list is empty" returns at once with
+14.9 GB still taken. Hence: join the preload first, then unload and poll. Once
+loaded, the memory is back 0.25 s after the call.
+
+**A draft is never stored, and never overwritten by untranslated lines.**
+Translations join sentences by index, and YouTube may serve another track next
+time. After a draft, `run` skips the "show the original first" step, and each
+batch's window runs up to the next line's start: a draft cue in the pause between two
+batches would otherwise belong to neither and stay on screen.
+
 **Untranscribed speech is not re-transcribed.** Re-decoding the VAD speech no word
 covers looked like the fix for lines lost in overlapping talk; measured, about
 30 % of what it recovered was right and the rest was hallucination
@@ -227,8 +264,28 @@ measured 60.5 → 57.9 s on 736 lines, n = 1 — near noise, which is why
 retime ~150 s, diarization 40 s, context 16 s, translation 66 s. Translation is
 not the bottleneck; transcription repairs are.
 
+**Translation follows the playhead** (`translate._Schedule`). A free worker takes
+the first untranslated line from the viewer on, unless another is about to reach
+it; else it reads on from its own last line; else it opens the middle of the
+longest gap. Reading on is what keeps the history: from the start of a video
+about 9 batches are translated cold, against 7 with the old fixed lanes. After a
+jump the batches grow 4, 8, 16 lines. With full batches at once, a seek on
+`fhpAolluo9g` waited 22 s for its first translated line; with the ramp, 5–10 s
+(three runs), and up to 6 s more bare original before the second batch lands.
+That is the other seven requests sharing the GPU, and fewer workers do not help:
+4 were no faster per batch (median 7.5 vs 6.1 s) and slower overall (132 lines:
+14.9 s with 8 workers, 18.6 s with 4, 24.8 s with 1).
+
+**What captions-first buys** (2026-12-24, no model loaded, a client playing in
+real time): `fhpAolluo9g` watched from 600 s had its first translated line after
+8.9 and 9.8 s, of which ~8 s is loading gemma4:12b. `VlaTbwhSSqk` took 10.6 s,
+against 91.9 s with `audio.draft` off on the same busy machine; the whole job
+went 103.5 → 114.7 s. From the first line to the end, every sample in which
+someone was speaking had a translation (803 of 803), across the swap from draft
+to Whisper.
+
 **Stages run serially and release their VRAM.** Demucs (~4 GB), Whisper (~3 GB)
-and a 12–14 B model (~9 GB) never coexist. Peak stays under 9 GB on a 16 GB card.
+and a 12–14 B model (gemma4:12b: 11.4 GB) never coexist on a 16 GB card.
 A candidate model must fit in about 9 GB; Qwen3.8-27B (15 GB) does not run here.
 
 **Terminology is never hand-written; it is grounded in wiki titles** (`terms.py`).
@@ -315,7 +372,7 @@ swapping the LLM must not re-run Whisper. `tests/test_fingerprints.py` pins this
 
 - `asr_fingerprint` covers everything shaping the stored sentences: the Whisper
   model, the forced language, batching and the prompt, vocal isolation,
-  diarization, the caption source, the sentence-building thresholds, and
+  diarization, the caption source and the languages taken from auto-captions, the sentence-building thresholds, and
   `INGEST_VERSION`.
 - `translation_fingerprint` covers the LLM, prompt version, style, target
   language, whether the summary pass ran, and the wiki lookup.
@@ -353,7 +410,8 @@ from code that no longer exists.
 `requestAnimationFrame`, which does not fire in a background tab — automation
 sees `visibilityState: "hidden"`, zero frames, and an empty overlay while the code
 is perfectly fine. Verify the backend by reading what the WebSocket sends; ask a
-human to look at the screen for the rest.
+human to look at the screen for the rest. A client that sends no
+`{"position": …}` is a viewer sitting at 0 s, and gets the start translated first.
 
 **ASR changes are scored with `dualsub-eval`** (`youtube_dualsub/asr_eval.py`,
 set in `eval/asr_set.json`). Run it before and after, with `--compare`. Its
@@ -366,6 +424,9 @@ on `SVihhbs64aU` most of the WER is Whisper dropping overlapped shouting), so
 read differences between runs, not the level. Only the timing of lines whose
 first four letters open a transcript line is scored. Before this set, every
 ASR measurement here rested on `0RcKbPmnvRU` (48 lines).
+
+`dualsub-eval` scores Whisper's transcript, so it turns `audio.auto_caption_languages` off;
+`--set audio.auto_caption_languages=["en"]` scores what the app uses.
 
 **Measure on real output before concluding.** Every wrong diagnosis in this
 project's history came from reasoning about the code instead of instrumenting it,
